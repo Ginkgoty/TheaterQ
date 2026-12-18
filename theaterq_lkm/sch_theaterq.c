@@ -44,6 +44,21 @@ along with this program; If not, see <http://www.gnu.org/licenses/>.
 
 #include "include/uapi/linux/pkt_sch_theaterq.h"
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,1,0)
+// Added in 6.1 (include/net/pkt_sched.h); same definition for older kernels
+static inline bool tc_qdisc_stats_dump(struct Qdisc *sch, unsigned long cl,
+                                       struct qdisc_walker *arg)
+{
+    if (arg->count >= arg->skip && arg->fn(sch, cl, arg) < 0) {
+        arg->stop = 1;
+        return false;
+    }
+
+    arg->count++;
+    return true;
+}
+#endif
+
 // DATA + HELPER FUNCTIONS =====================================================
 
 #define THEATERQ_INGEST_MAXLEN 256
@@ -548,7 +563,7 @@ static int theaterq_start_replay(struct theaterq_sched_data *q, u64 now)
     q->t_busy_time = 0ULL;
     q->stage = THEATERQ_STAGE_RUN;
     q->t_updated = now;
-    memset(q->r_routes_busy, (reorder_routes + 1) * sizeof(u64), 0);
+    memset(q->r_routes_busy, 0, (reorder_routes + 1) * sizeof(u64));
     WRITE_ONCE(q->current_entry, q->e_head);
 
     return 0;
@@ -612,7 +627,7 @@ static ssize_t ingest_cdev_write(struct file *filp, const char __user *buffer,
     char kbuf[THEATERQ_INGEST_MAXLEN];
     size_t actual_read = 0;
     ssize_t ret = 0;
-    struct theaterq_entry *entry;
+    struct theaterq_entry *entry = NULL;
 
     if (len == 0) {
         printk(KERN_WARNING
@@ -633,6 +648,10 @@ static ssize_t ingest_cdev_write(struct file *filp, const char __user *buffer,
         for (int i = 0; i < to_copy; i++) {
             char c = kbuf[i];
 
+            // Tolerate CRLF line endings
+            if (c == '\r')
+                continue;
+
             // Reading character by character, until hitting the first \n
             // If the buffer is full and no full entry could be found, the
             // line must be invalid
@@ -648,7 +667,10 @@ static ssize_t ingest_cdev_write(struct file *filp, const char __user *buffer,
             q->ingest_helper.lbuf[q->ingest_helper.lpos++] = c;
 
             if (c == '\n') {
-                if (q->ingest_helper.lpos == 1) continue;
+                if (q->ingest_helper.lpos == 1) {
+                    q->ingest_helper.lpos = 0;
+                    continue;
+                }
 
                 // Valid lines must be start with a digit, ignore otherwise
                 // (Could be comments or CSV headers)
@@ -660,7 +682,7 @@ static ssize_t ingest_cdev_write(struct file *filp, const char __user *buffer,
                 // Replace the \n before parsing to mark end of string
                 q->ingest_helper.lbuf[q->ingest_helper.lpos - 1] = '\0';
 
-                struct theaterq_entry *entry = kmem_cache_alloc(theaterq_cache, GFP_KERNEL);
+                entry = kmem_cache_alloc(theaterq_cache, GFP_KERNEL);
                 if (!entry) {
                     printk(KERN_ERR 
                            "sch_theaterq: Unable to alloc memory for entry\n");
@@ -766,8 +788,20 @@ static ssize_t ingest_cdev_write(struct file *filp, const char __user *buffer,
                     goto cleanup_failed_entry;
                 }
 
+                if (entry->jitter > S32_MAX || entry->latency > S64_MAX) {
+                    printk(KERN_WARNING
+                           "sch_theaterq: Latency or jitter too large at entry %llu!\n",
+                            q->e_entries + 1);
+                    ret = -EINVAL;
+                    goto cleanup_failed_entry;
+                }
+
                 entry->keep = entry->keep * THEATERQ_NS_PER_US; // µs -> ns 
-                entry->rate = div64_u64(entry->rate, 8); // bits per second -> byte per second
+                // bits per second -> byte per second; negative = no limit
+                if (entry->rate >= 0)
+                    entry->rate = div64_u64(entry->rate, 8);
+                else
+                    entry->rate = -1;
                 entry->next = NULL;
 
                 // Access to the linked list only under lock, to prevent
@@ -1427,11 +1461,8 @@ static int theaterq_change(struct Qdisc *sch, struct nlattr *opt,
     if (tb[TCA_THEATERQ_PRNG_SEED]) {
         q->prng.seed = nla_get_u64(tb[TCA_THEATERQ_PRNG_SEED]);
         q->prng.seed_set = true;
-    } else {
-        q->prng.seed = get_random_u64();
-        q->prng.seed_set = false;
+        prandom_seed_state(&q->prng.prng_state, q->prng.seed);
     }
-    prandom_seed_state(&q->prng.prng_state, q->prng.seed);
 
     if (tb[TCA_THEATERQ_USE_BYTEQ])
         q->use_byte_queue = nla_get_u8(tb[TCA_THEATERQ_USE_BYTEQ]) != 0;
@@ -1480,23 +1511,25 @@ static int theaterq_init(struct Qdisc *sch, struct nlattr *opt,
     int ret;
     struct theaterq_sched_data *q = qdisc_priv(sch);
 
-    q->r_routes_busy = kmalloc((reorder_routes + 1) * sizeof(u64), 
-                                   GFP_KERNEL);
+    // ->destroy() runs after a failed ->init(), so everything it touches
+    // must be initialized before the first error return; arrays allocated
+    // here are freed there.
+    spin_lock_init(&q->e_lock);
+    qdisc_watchdog_init(&q->fifo_watchdog, sch);
+    qdisc_watchdog_init(&q->edfq_watchdog, sch);
 
+    q->r_routes_busy = kcalloc(reorder_routes + 1, sizeof(u64), GFP_KERNEL);
     if (!q->r_routes_busy) {
         printk(KERN_ERR "sch_theaterq: Unable to allocate memory for reorder route cache.\n");
         return -ENOMEM;
     }
 
-    q->r_fifo_occupancy = kmalloc((bottleneck_fifos + 1) * sizeof(u64),
-                                    GFP_KERNEL);
+    q->r_fifo_occupancy = kcalloc(bottleneck_fifos + 1, sizeof(u64),
+                                  GFP_KERNEL);
     if (!q->r_fifo_occupancy) {
         printk(KERN_ERR "sch_theaterq: Unable to allocate memory for fifo occupancy counters.\n");
-        kfree(q->r_routes_busy);
         return -ENOMEM;
     }
-
-    memset(q->r_fifo_occupancy, (reorder_routes + 1) * sizeof(u64), 0);
 
     // We will manage our queue sizes ourselves
     sch->limit = __UINT32_MAX__;
@@ -1512,9 +1545,11 @@ static int theaterq_init(struct Qdisc *sch, struct nlattr *opt,
     q->t_updated = THEATERQ_NO_EXPIRY;
     q->deletion_pending = false;
 
-    spin_lock_init(&q->e_lock);
-    qdisc_watchdog_init(&q->fifo_watchdog, sch);
-    qdisc_watchdog_init(&q->edfq_watchdog, sch);
+    // Random seed unless the options set one; later changes keep the seed
+    // unless they set a new one
+    q->prng.seed = get_random_u64();
+    q->prng.seed_set = false;
+    prandom_seed_state(&q->prng.prng_state, q->prng.seed);
 
     if (!opt) return -EINVAL;
 
@@ -1538,7 +1573,8 @@ static void theaterq_reset(struct Qdisc *sch)
     qdisc_reset_queue(sch);
     theaterq_edfq_reset(sch);
     theaterq_fifo_reset(sch);
-    memset(q->r_fifo_occupancy, (reorder_routes + 1) * sizeof(u64), 0);
+    memset(q->r_fifo_occupancy, 0, (bottleneck_fifos + 1) * sizeof(u64));
+    memset(q->r_routes_busy, 0, (reorder_routes + 1) * sizeof(u64));
     // Leave the syncgroup but do not stop the other members
     theaterq_syncgroup_leave(q);
     theaterq_stop_replay(q, true);
@@ -1754,11 +1790,11 @@ module_param(syncgrps_members, byte, S_IRUSR | S_IRGRP | S_IROTH);
 MODULE_PARM_DESC(syncgrps_members, 
                  "Maximum members per synchronization group (u8, default=8)");
 
-module_param(reorder_routes, short, S_IRUSR | S_IRGRP | S_IROTH);
+module_param(reorder_routes, ushort, S_IRUSR | S_IRGRP | S_IROTH);
 MODULE_PARM_DESC(reorder_routes, 
                  "Number of different reorder routes to keep track of (u16, default=255)");
 
-module_param(bottleneck_fifos, short, S_IRUSR | S_IRGRP | S_IROTH);
+module_param(bottleneck_fifos, ushort, S_IRUSR | S_IRGRP | S_IROTH);
 MODULE_PARM_DESC(bottleneck_fifos,
                  "Number of different bottlneck fifo occupancy counters (u16, default=255)");
 
@@ -1794,7 +1830,19 @@ static int __init sch_theaterq_init(void)
         }
     }
 
-    return register_qdisc(&theaterq_qdisc_ops);
+    int ret = register_qdisc(&theaterq_qdisc_ops);
+    if (ret == 0)
+        return 0;
+
+    i = syncgrps;
+    while (--i >= 0)
+        kfree(theaterq_syncgrps[i].members);
+
+    kfree(theaterq_syncgrps);
+    theaterq_syncgrps = NULL;
+    kmem_cache_destroy(theaterq_cache);
+    theaterq_cache = NULL;
+    return ret;
 
 init_failed:
     while (--i >= 0) {
@@ -1810,6 +1858,8 @@ init_failed:
 
 static void __exit sch_theaterq_exit(void)
 {
+    unregister_qdisc(&theaterq_qdisc_ops);
+
     if (theaterq_cache) {
         kmem_cache_destroy(theaterq_cache);
         theaterq_cache = NULL;
@@ -1823,8 +1873,6 @@ static void __exit sch_theaterq_exit(void)
         kfree(theaterq_syncgrps);
         theaterq_syncgrps = NULL;
     }
-
-    unregister_qdisc(&theaterq_qdisc_ops);
 }
 
 module_init(sch_theaterq_init);

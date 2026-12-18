@@ -29,6 +29,12 @@ along with this program; If not, see <http://www.gnu.org/licenses/>.
 #include "tc_util.h"
 #include "tc_common.h"
 
+// iproute2 >= 6.x passes 'const struct qdisc_util *' to plugin callbacks;
+// older releases (e.g. 5.15) do not: build those with -DTHEATERQ_QU_CONST=
+#ifndef THEATERQ_QU_CONST
+#define THEATERQ_QU_CONST const
+#endif
+
 #define Q_THEATERQ_FLAG_NOT_SET 2
 #define Q_THEATER_CHECK_FLAG(var, str) do { \
                 if (var != Q_THEATERQ_FLAG_NOT_SET) { \
@@ -56,7 +62,7 @@ static void explain1(const char *arg)
     fprintf(stderr, "Illegal \"%s\"\n", arg);
 }
 
-static int theaterq_parse_opt(const struct qdisc_util *qu, int argc, 
+static int theaterq_parse_opt(THEATERQ_QU_CONST struct qdisc_util *qu, int argc, 
                               char **argv, struct nlmsghdr *n, const char *dev)
 {
     __u32 stage = THEATERQ_STAGE_UNSPEC;
@@ -194,14 +200,14 @@ static int theaterq_parse_opt(const struct qdisc_util *qu, int argc,
         addattr_l(n, 2048, TCA_THEATERQ_ALLOW_GSO, &allow_gso, sizeof(allow_gso)) < 0)
             return -1;
     if (enable_ecn != Q_THEATERQ_FLAG_NOT_SET &&
-        addattr_l(n, 2048, TCA_THEATERQ_ALLOW_GSO, &enable_ecn, sizeof(enable_ecn)) < 0)
+        addattr_l(n, 2048, TCA_THEATERQ_ENABLE_ECN, &enable_ecn, sizeof(enable_ecn)) < 0)
             return -1;
 
     addattr_nest_end(n, tail);
     return 0;
 }
 
-static int theaterq_print_opt(const struct qdisc_util *qu, FILE *f, 
+static int theaterq_print_opt(THEATERQ_QU_CONST struct qdisc_util *qu, FILE *f, 
                               struct rtattr *opt)
 {
     __u32 stage = THEATERQ_STAGE_UNSPEC;
@@ -367,7 +373,7 @@ static int theaterq_print_opt(const struct qdisc_util *qu, FILE *f,
         print_float(PRINT_JSON, "loss", NULL, 
                     (1. * entry_current->loss) / UINT32_MAX);
         if (entry_current->loss)
-            print_float(PRINT_FP, NULL, " loss", 
+            print_float(PRINT_FP, NULL, " loss %g%%", 
                         (100. * entry_current->loss) / UINT32_MAX);
 
         print_u64(PRINT_ANY, "limit", " limit %llu", 
@@ -380,7 +386,7 @@ static int theaterq_print_opt(const struct qdisc_util *qu, FILE *f,
                 print_float(PRINT_JSON, "duplicate_delay", NULL,
                             (double) entry_current->dup_delay / 1000000000.0);
             } else {
-                print_float(PRINT_FP, NULL, " duplicate_probability",
+                print_float(PRINT_FP, NULL, " duplicate_probability %g%%",
                             (100. * entry_current->dup_prob) / UINT32_MAX);
                 print_string(PRINT_FP, NULL, " %s",
                             sprint_time64(entry_current->dup_delay, b1));
@@ -393,7 +399,7 @@ static int theaterq_print_opt(const struct qdisc_util *qu, FILE *f,
     return 0;
 }
 
-static int theaterq_print_xstats(const struct qdisc_util *qu, FILE *f,
+static int theaterq_print_xstats(THEATERQ_QU_CONST struct qdisc_util *qu, FILE *f,
                                  struct rtattr *xstats)
 {
     struct tc_theaterq_xstats _stats = {};

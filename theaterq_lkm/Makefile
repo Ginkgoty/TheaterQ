@@ -6,6 +6,9 @@ PWD := $(shell pwd)
 EXTRA_CFLAGS = -I$(PWD)/include -Werror
 obj-m += sch_theaterq.o
 ccflags-y += -I$(PWD)/include
+# Kernels before 5.18 build with -std=gnu89; this module uses C99/C11
+# declarations (5.18 and later build with -std=gnu11 anyway).
+ccflags-y += -std=gnu11 -Wno-declaration-after-statement
 
 .PHONY: clean
 
